@@ -102,7 +102,13 @@ export function mount(host) {
     if (!view) return;
     const {id, doc} = view;
     const choices = new Map(lists).set(id, {title: doc.title});
-    select.replaceChildren(...Array.from(choices, ([key, list]) => new Option(list.title, key)));
+    const counts = new Map();
+    const options = [...choices].sort(([a], [b]) => a.localeCompare(b)).map(([key, {title}]) => {
+      const count = (counts.get(title) ?? 0) + 1;
+      counts.set(title, count);
+      return new Option(count === 1 ? title : title + ' (' + count + ')', key);
+    });
+    select.replaceChildren(...options);
     select.value = id;
     const done = doc.tasks.filter(task => task.done).length;
     find('progress').max = doc.tasks.length || 1;
@@ -224,8 +230,15 @@ export function mount(host) {
     const picked = await storage.pickWorkspaceFile({extensions: [EXTENSION], signal});
     check();
     if (!picked) return;
-    const file = await context.files.read(filePath(picked));
+    const path = filePath(picked);
+    const version = await context.files.version(path);
     check();
+    if (version.bytes > MAX_BYTES) throw new ListError('Choose a list up to 512 KiB.');
+    const file = await context.files.read(path);
+    check();
+    if (version.sha256 !== file.sha256 || version.acceptedRevision !== file.acceptedRevision) {
+      throw new ListError('The file changed during import. Choose it again.');
+    }
     return change(decodeList(file.data), true);
   }
 
@@ -271,6 +284,12 @@ export function mount(host) {
     if (!button || button.disabled) return;
     const {action, index} = button.dataset;
     run(() => actions[action](Number(index)), action === 'remove' ? 'button[data-index="' + index + '"]' : 'form input');
+  }, {signal});
+  window.addEventListener('beforeunload', event => {
+    if (valid() && (dirty() || pending)) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
   }, {signal});
   input.addEventListener('input', notify, {signal});
   find('form').addEventListener('submit', event => {
