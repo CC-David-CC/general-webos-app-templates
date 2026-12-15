@@ -1,0 +1,8 @@
+{
+  "title": "Workshop prep",
+  "tasks": [
+    {"text": "Book a meeting room", "done": true},
+    {"text": "Print the agenda", "done": false},
+    {"text": "Check the projector & audio", "done": false}
+  ]
+}
