@@ -1,0 +1,126 @@
+-- Run once as the platform migration owner after Files. No account is enrolled here.
+\set ON_ERROR_STOP on
+BEGIN;
+
+CREATE SCHEMA webos_todo_example;
+REVOKE ALL ON SCHEMA webos_todo_example FROM PUBLIC;
+
+-- One version of a list is the parent of an ordered set of tasks. The platform
+-- creates its revision row *after* the writer and reconstruction check.
+CREATE TABLE webos_todo_example.list_version (
+    subject text,
+    item uuid,
+    ordinal bigint,
+    title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 80
+        AND title = btrim(title) AND title !~ '[[:cntrl:]]'),
+    PRIMARY KEY (subject, item, ordinal),
+    FOREIGN KEY (subject, item, ordinal) REFERENCES webos_files.revision(subject, id, ordinal)
+        DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE webos_todo_example.task (
+    subject text,
+    item uuid,
+    ordinal bigint,
+    position integer CHECK (position BETWEEN 1 AND 250),
+    label text NOT NULL CHECK (char_length(label) BETWEEN 1 AND 240
+        AND label = btrim(label) AND label !~ '[[:cntrl:]]'),
+    done boolean NOT NULL,
+    PRIMARY KEY (subject, item, ordinal, position),
+    FOREIGN KEY (subject, item, ordinal) REFERENCES webos_todo_example.list_version
+        ON DELETE CASCADE
+);
+ALTER TABLE webos_todo_example.list_version ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_todo_example.task ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON ALL TABLES IN SCHEMA webos_todo_example FROM PUBLIC;
+
+-- The platform supplies the authorized subject and edition. Reject extra
+-- fields, mistyped booleans and oversized arrays before creating any tasks.
+CREATE FUNCTION webos_todo_example.write_v1(who text, target uuid, edition bigint, doc jsonb)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF jsonb_typeof(doc->'title') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(doc->'tasks') IS DISTINCT FROM 'array'
+       OR doc - 'title' - 'tasks' <> '{}'::jsonb THEN
+        RAISE EXCEPTION 'Invalid list' USING ERRCODE = '22023';
+    END IF;
+    IF jsonb_array_length(doc->'tasks') > 250 OR EXISTS (
+        SELECT FROM jsonb_array_elements(doc->'tasks') AS t(value)
+        WHERE jsonb_typeof(value->'text') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(value->'done') IS DISTINCT FROM 'boolean'
+           OR value - 'text' - 'done' <> '{}'::jsonb
+    ) THEN
+        RAISE EXCEPTION 'Invalid tasks' USING ERRCODE = '22023';
+    END IF;
+
+    INSERT INTO webos_todo_example.list_version VALUES (who, target, edition, doc->>'title');
+    INSERT INTO webos_todo_example.task
+        SELECT who, target, edition, n, value->>'text', (value->>'done')::boolean
+        FROM jsonb_array_elements(doc->'tasks') WITH ORDINALITY AS t(value, n);
+EXCEPTION WHEN check_violation THEN
+    RAISE EXCEPTION 'Invalid list name or task text' USING ERRCODE = '22023';
+END;
+$$;
+
+-- Never select the latest rows here. Files can reconstruct an older edition.
+CREATE FUNCTION webos_todo_example.read_v1(who text, target uuid, edition bigint)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT jsonb_build_object('title', l.title, 'tasks', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('text', t.label, 'done', t.done) ORDER BY t.position)
+          FROM webos_todo_example.task t
+         WHERE (t.subject, t.item, t.ordinal) = (who, target, edition)
+    ), '[]'::jsonb))
+    FROM webos_todo_example.list_version l
+    WHERE (l.subject, l.item, l.ordinal) = (who, target, edition)
+$$;
+
+CREATE FUNCTION webos_todo_example.cleanup(who text, target uuid)
+RETURNS text[] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    DELETE FROM webos_todo_example.list_version WHERE (subject, item) = (who, target);
+    RETURN ARRAY[]::text[]; -- No attachments to release.
+END;
+$$;
+
+INSERT INTO webos_files.project_codec(codec, app, function_schema, writer, reader)
+    VALUES ('todo-example/1', 'todo-example', 'webos_todo_example', 'write_v1', 'read_v1');
+INSERT INTO webos_files.private_project_cleanup(app, function_schema, function_name)
+    VALUES ('todo-example', 'webos_todo_example', 'cleanup');
+
+-- These are the only entry points for the Files role. The signed actor, app
+-- admission, optimistic concurrency and quotas are checked by Files.
+CREATE FUNCTION webos_todo_example.list_projects(after_id uuid)
+RETURNS TABLE(id uuid, title text, revision text, digest text, size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('todo-example/1', after_id)
+$$;
+
+CREATE FUNCTION webos_todo_example.open_project(target uuid, expected text)
+RETURNS TABLE(id uuid, title text, revision text, digest text, size bigint, body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('todo-example/1', target, expected)
+$$;
+
+CREATE FUNCTION webos_todo_example.save_project(target uuid, project_title text, expected text, payload bytea)
+RETURNS TABLE(id uuid, title text, revision text, digest text, size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    IF payload IS NULL OR octet_length(payload) NOT BETWEEN 1 AND 524288 THEN
+        RAISE EXCEPTION 'Invalid list size' USING ERRCODE = '22023';
+    END IF;
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project(
+        'todo-example/1', target, project_title, expected, payload);
+    IF saved.size > 524288 OR (convert_from(payload, 'UTF8')::jsonb->>'title') IS DISTINCT FROM project_title THEN
+        RAISE EXCEPTION 'Invalid list size or title' USING ERRCODE = '22023';
+    END IF;
+    RETURN QUERY SELECT saved.id, saved.title, saved.revision, saved.digest, saved.size;
+END;
+$$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_todo_example FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_todo_example TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_todo_example.list_projects(uuid),
+    webos_todo_example.open_project(uuid, text),
+    webos_todo_example.save_project(uuid, text, text, bytea) TO :"files_role";
+
+COMMIT;
