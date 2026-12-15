@@ -144,7 +144,7 @@ def assemble(webos, output):
     backend = (host / "scripts/package_viewer_backend.py").read_text()
     paths.update("apps/" + slug for slug in re.findall(r"\('([a-z-]+)', 'webos_.*_backend'", backend))
     paths.update(re.findall(r"'(apps/[a-z-]+)'", backend))
-    paths.update(["apps/terminal", "apps/linux", "platform/ledger"])
+    paths.update(["apps/terminal", "apps/linux", "apps/pohoda", "platform/ledger"])
     for path in sorted(paths):
         clone(webos / path, host / path, pins[path]["commit"])
     clone(APP, host / "apps/todo-example", pin)
